@@ -1,0 +1,521 @@
+name: GL14.04 - CloudGuard release readiness
+# GL14.04-R2. Follows "GL14.04 - CloudGuard qualification" without repeating its tests.
+#   - Runners pinned to ubuntu-24.04 (Python 3.12, the target of ci/semgrep-requirements.txt).
+#   - Provenance: run, attempt, branch, workflow blob SHA (recomputed), run commit in main history,
+#     artifact origin (run, commit, repository) and artifact sha256 digest, all checked via the API.
+#   - SonarCloud: blocking quality gate, analysis bound to branch main and to the exact GitLab SHA.
+#   - Secrets: gitleaks blocking; the raw report is uploaded only after masking is verified.
+#   - SAST: Semgrep, pinned; only a sanitized report is uploaded; grave findings require review at publication.
+#   - Images: bases pinned by digest through BuildKit named contexts; Trivy blocking policy;
+#     compressed archive with a size cap (GitHub Free artifact storage 0.5 GB). Nothing is pushed here.
+# No deployment, no migration, no production access, no write to GitLab unless explicitly enabled.
+'on':
+  push:
+    branches: [gl14-04-r2-essai]
+  workflow_dispatch:
+    inputs:
+      qualification_run_id:
+        description: Run ID of the official GL14.04 qualification workflow
+        required: true
+        default: '51062402302'
+      qualification_run_attempt:
+        description: Exact attempt of that run
+        required: true
+        default: '1'
+      frontend_ai:
+        description: VITE_CLOUDGUARD_AI_ENABLED for the frontend image (GitLab deploy expects true)
+        type: choice
+        options: ['true', 'false']
+        default: 'true'
+permissions: {}
+concurrency:
+  group: gl14-04-release-readiness-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_ASKPASS: /bin/false
+  GIT_CONFIG_NOSYSTEM: '1'
+  GIT_CONFIG_GLOBAL: /dev/null
+  BACKEND_SHA: 79597f4d061757536262300b058fe5f3cdd94985
+  FRONTEND_SHA: 34bd84e673932312ed112a379a07e7e0915cbd85
+  QUALIFICATION_WORKFLOW_PATH: .github/workflows/gl14-04-qualification.yml
+  QUALIFICATION_WORKFLOW_NAME: GL14.04 - CloudGuard qualification
+  QUALIFICATION_WORKFLOW_BLOB: 5c77318333567d7fd7d4225530da78138fddc69d
+  QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id || '51062402302' }}
+  QUALIFICATION_RUN_ATTEMPT: ${{ inputs.qualification_run_attempt || '1' }}
+  FRONTEND_AI: ${{ inputs.frontend_ai || 'true' }}
+  SONAR_HOST_URL: https://sonarcloud.io
+  SONAR_ORGANIZATION: cloudguard-application
+  SONAR_SCANNER_IMAGE: sonarsource/sonar-scanner-cli:12.3.0.4285_8.1.0@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  SEMGREP_RULES_COMMIT: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+  MAX_IMAGE_ARTIFACT_BYTES: '230000000'
+jobs:
+  selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+    - name: Python 3.12 and locked Semgrep requirements
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+        python3 -m venv --help > /dev/null
+        grep -q -- '--hash=sha256:6a93bd55b979c9bbb9297bc30d6df287e38ddb77fc4102ea03247075d751cadb' ci/semgrep-requirements.txt
+        test -z "$(grep -E '^[A-Za-z0-9_.-]+==' ci/semgrep-requirements.txt | grep -v ' \\$' || true)"
+    - name: CI policy scripts - unit tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -B -W error::ResourceWarning -m unittest discover -s ci/tests -v
+    - name: Inputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        grep -Eq '^[0-9]{1,20}$' <<< "$QUALIFICATION_RUN_ID"
+        grep -Eq '^[0-9]{1,3}$' <<< "$QUALIFICATION_RUN_ATTEMPT"
+        grep -Eq '^(true|false)$' <<< "$FRONTEND_AI"
+
+  sonarcloud:
+    needs: selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [backend, frontend]
+    env:
+      COMPONENT: ${{ matrix.component }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        path: ci-repo
+    - name: Select commit and project
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$COMPONENT" in backend) sha="$BACKEND_SHA" ;; frontend) sha="$FRONTEND_SHA" ;; *) exit 1 ;; esac
+        {
+          echo "SHA=$sha"
+          echo "PROJECT_KEY=cloudguard-application_cloudguard-$COMPONENT"
+          echo "REPO_URL=https://gitlab.com/cloudguard-application/cloudguard-$COMPONENT.git"
+        } >> "$GITHUB_ENV"
+    - name: The commit belongs to GitLab main
+      shell: bash
+      run: |
+        set -euo pipefail
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main "$REPO_URL" source
+        git -C source merge-base --is-ancestor "$SHA" HEAD
+        git -C source checkout --quiet --detach "$SHA"
+        test "$(git -C source rev-parse HEAD)" = "$SHA"
+        if [ "$(git -C source rev-parse origin/main)" = "$SHA" ]; then echo "GITLAB_MAIN_HEAD=$SHA"; else echo "GITLAB_MAIN_CONTAINS=$SHA (main has moved on)"; fi
+    - name: Existing SonarCloud analysis of this commit on main
+      id: existing
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsS --retry 3 --max-time 30 -G "$SONAR_HOST_URL/api/project_analyses/search" \
+          --data-urlencode "project=$PROJECT_KEY" --data-urlencode branch=main --data-urlencode ps=100 -o analyses.json
+        analysis="$(python3 -c 'import json,os; a=[x["key"] for x in json.load(open("analyses.json")).get("analyses",[]) if x.get("revision")==os.environ["SHA"]]; print(a[0] if len(a)==1 else ("AMBIGUOUS" if a else ""))')"
+        test "$analysis" != AMBIGUOUS
+        echo "analysis=$analysis" >> "$GITHUB_OUTPUT"
+        echo "SONAR_EXISTING_ANALYSIS_ON_MAIN=${analysis:-NONE}"
+    - name: Verify the qualification run, its workflow and its artifact (GitHub API)
+      if: steps.existing.outputs.analysis == ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        api() { curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "https://api.github.com/repos/$GITHUB_REPOSITORY/$1" -o "$2"; }
+        api "actions/runs/$QUALIFICATION_RUN_ID/attempts/$QUALIFICATION_RUN_ATTEMPT" run.json
+        head="$(python3 -c 'import json; print(json.load(open("run.json"))["head_sha"])')"
+        grep -Eq '^[0-9a-f]{40}$' <<< "$head"
+        api "contents/$QUALIFICATION_WORKFLOW_PATH?ref=$head" workflow.json
+        api "compare/main...$head" compare.json
+        api "actions/runs/$QUALIFICATION_RUN_ID/artifacts?per_page=100" artifacts.json
+        python3 ci-repo/ci/verify_run.py --run run.json --artifacts artifacts.json --workflow-content workflow.json --compare compare.json \
+          --run-id "$QUALIFICATION_RUN_ID" --attempt "$QUALIFICATION_RUN_ATTEMPT" --repo "$GITHUB_REPOSITORY" \
+          --workflow-path "$QUALIFICATION_WORKFLOW_PATH" --workflow-name "$QUALIFICATION_WORKFLOW_NAME" \
+          --workflow-blob-sha "$QUALIFICATION_WORKFLOW_BLOB" \
+          --artifact-name "$COMPONENT-qualification-$QUALIFICATION_RUN_ID-$QUALIFICATION_RUN_ATTEMPT" \
+          --require "test \"\$(git -C source rev-parse HEAD)\" = $SHA" --require "cloudguard-application/cloudguard-$COMPONENT.git" | tee verification.txt
+        bash ci-repo/ci/fetch_artifact.sh "$(sed -n 's/^ARTIFACT_ID=//p' verification.txt)" "$(sed -n 's/^ARTIFACT_DIGEST=//p' verification.txt)" evidence
+    - name: Validate and relocate the coverage report
+      if: steps.existing.outputs.analysis == ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$(find evidence -name qualification-context.txt -printf '%h\n')"
+        test "$(printf '%s\n' "$dir" | wc -l)" = 1 && test -n "$dir"
+        mkdir -p source/reports source/coverage
+        if [ "$COMPONENT" = backend ]; then report="$dir/coverage.xml"; out=source/reports/coverage.xml; else report="$dir/lcov.info"; out=source/coverage/lcov.info; fi
+        python3 ci-repo/ci/check_coverage.py "$COMPONENT" --report "$report" --root source --output "$out" --context "$dir/qualification-context.txt" \
+          --expect "component=$COMPONENT" --expect "gitlab_sha=$SHA" --expect "github_run_id=$QUALIFICATION_RUN_ID" \
+          --expect "github_run_attempt=$QUALIFICATION_RUN_ATTEMPT" --expect production_change=NOT_RUN
+    - name: SonarCloud analysis and blocking quality gate
+      if: steps.existing.outputs.analysis == ''
+      shell: bash
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      run: |
+        set -euo pipefail
+        : "${SONAR_TOKEN:?SONAR_TOKEN manquant}"
+        if [ "$COMPONENT" = backend ]; then
+          args=(-Dsonar.python.coverage.reportPaths=reports/coverage.xml "-Dsonar.sources=app,alembic,scripts" "-Dsonar.tests=tests,scripts"
+                "-Dsonar.test.inclusions=tests/**/*.py,scripts/test_*.py" "-Dsonar.exclusions=scripts/test_*.py")
+        else
+          args=(-Dsonar.javascript.lcov.reportPaths=coverage/lcov.info "-Dsonar.sources=src,scripts" "-Dsonar.tests=src,scripts"
+                "-Dsonar.test.inclusions=src/**/*.test.ts,src/**/*.test.tsx,scripts/test_*.py" "-Dsonar.exclusions=src/**/*.test.ts,src/**/*.test.tsx,scripts/test_*.py")
+        fi
+        docker run --rm --user "$(id -u):$(id -g)" -e SONAR_TOKEN -e SONAR_USER_HOME=/usr/src/.sonar \
+          -v "$PWD/source:/usr/src" -w /usr/src --entrypoint sonar-scanner "$SONAR_SCANNER_IMAGE" "${args[@]}" \
+          -Dsonar.projectKey="$PROJECT_KEY" -Dsonar.organization="$SONAR_ORGANIZATION" -Dsonar.host.url="$SONAR_HOST_URL" \
+          -Dsonar.branch.name=main -Dsonar.scm.revision="$SHA" -Dsonar.sourceEncoding=UTF-8 \
+          -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300
+    - name: The analysis is bound to main and to the expected SHA
+      if: steps.existing.outputs.analysis == ''
+      shell: bash
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      run: |
+        set -euo pipefail
+        task="$(sed -n 's/^ceTaskId=//p' source/.scannerwork/report-task.txt)"
+        grep -Eq '^[A-Za-z0-9_-]{10,64}$' <<< "$task"
+        curl -fsS --retry 3 --max-time 30 -u "$SONAR_TOKEN:" -G "$SONAR_HOST_URL/api/ce/task" --data-urlencode "id=$task" -o task.json
+        curl -fsS --retry 3 --max-time 30 -u "$SONAR_TOKEN:" -G "$SONAR_HOST_URL/api/project_analyses/search" \
+          --data-urlencode "project=$PROJECT_KEY" --data-urlencode branch=main --data-urlencode ps=20 -o analyses.json
+        python3 - <<'PYTHON'
+        import json, os
+        task = json.load(open("task.json"))["task"]
+        assert task["status"] == "SUCCESS", task["status"]
+        assert task["componentKey"] == os.environ["PROJECT_KEY"], task["componentKey"]
+        assert task.get("branch") == "main" and task.get("branchType") == "BRANCH", (task.get("branch"), task.get("branchType"))
+        found = [a for a in json.load(open("analyses.json"))["analyses"] if a["key"] == task["analysisId"]]
+        assert len(found) == 1 and found[0].get("revision") == os.environ["SHA"], found
+        open(os.environ["GITHUB_ENV"], "a").write(f"ANALYSIS_ID={task['analysisId']}\n")
+        print(f"SONAR_ANALYSIS={task['analysisId']} branch=main revision={os.environ['SHA']}")
+        PYTHON
+    - name: Quality gate of the analysis bound to this commit
+      shell: bash
+      env:
+        EXISTING: ${{ steps.existing.outputs.analysis }}
+      run: |
+        set -euo pipefail
+        id="${EXISTING:-${ANALYSIS_ID:-}}"
+        test -n "$id"
+        curl -fsS --retry 3 --max-time 30 -G "$SONAR_HOST_URL/api/qualitygates/project_status" --data-urlencode "analysisId=$id" -o gate.json
+        status="$(python3 -c 'import json; print(json.load(open("gate.json"))["projectStatus"]["status"])')"
+        echo "SONAR_QUALITY_GATE=$status analysis=$id sha=$SHA branch=main"
+        test "$status" = OK
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git -C source rev-parse HEAD)" = "$SHA"
+        git -C source diff --exit-code HEAD --
+        test -z "$(git -C source status --porcelain --untracked-files=no)"
+        echo GITLAB_SOURCE_PRESERVATION=PASS
+    - name: Upload SonarCloud evidence
+      if: always()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: sonarcloud-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          analyses.json
+          gate.json
+          task.json
+          run.json
+          compare.json
+          verification.txt
+          source/.scannerwork/report-task.txt
+        retention-days: 7
+        if-no-files-found: warn
+
+  source-security:
+    needs: selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [backend, frontend]
+    env:
+      COMPONENT: ${{ matrix.component }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        path: ci-repo
+    - name: Clone exact GitLab source with history
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$COMPONENT" in backend) sha="$BACKEND_SHA" ;; frontend) sha="$FRONTEND_SHA" ;; *) exit 1 ;; esac
+        echo "SHA=$sha" >> "$GITHUB_ENV"
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main "https://gitlab.com/cloudguard-application/cloudguard-$COMPONENT.git" source
+        git -C source merge-base --is-ancestor "$sha" HEAD
+        git -C source checkout --quiet --detach "$sha"
+        test "$(git -C source rev-parse HEAD)" = "$sha"
+    - name: Install pinned and verified tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p tools reports
+        curl -fsSL --retry 3 -o tools/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+        echo "${GITLEAKS_SHA256}  tools/gitleaks.tar.gz" | sha256sum -c -
+        tar -xzf tools/gitleaks.tar.gz -C tools gitleaks
+        python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+        python3 -m venv tools/semgrep
+        tools/semgrep/bin/pip install --quiet --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: -r ci-repo/ci/semgrep-requirements.txt
+        tools/semgrep/bin/pip check
+        test "$(tools/semgrep/bin/semgrep --version 2>/dev/null | head -n 1)" = 1.190.0
+        git -c credential.helper= clone --quiet --filter=blob:none --no-checkout https://github.com/semgrep/semgrep-rules.git tools/semgrep-rules
+        git -C tools/semgrep-rules checkout --quiet --detach "$SEMGREP_RULES_COMMIT"
+        test "$(git -C tools/semgrep-rules rev-parse HEAD)" = "$SEMGREP_RULES_COMMIT"
+    - name: Secret detection - blocking for confirmed secrets
+      shell: bash
+      run: |
+        set -euo pipefail
+        raw="$RUNNER_TEMP/gitleaks-raw.json"
+        # --exit-code 0: a non-zero status can only mean the scanner itself failed.
+        if ! tools/gitleaks git source --redact --no-banner --log-level warn --exit-code 0 --report-format json --report-path "$raw"; then
+          rm -f "$raw"; echo "SCANNER_ERROR gitleaks"; exit 20
+        fi
+        status=0
+        python3 ci-repo/ci/security_policy.py secrets --report "$raw" --exceptions ci-repo/security/secret-exceptions.json \
+          > "reports/secrets-policy-$COMPONENT.txt" || status=$?
+        cat "reports/secrets-policy-$COMPONENT.txt"
+        # The raw report is published only when the policy proved it fully redacted (0 = clean, 10 = redacted findings).
+        if [ "$status" -eq 0 ] || [ "$status" -eq 10 ]; then cp "$raw" "reports/gitleaks-$COMPONENT.json"; fi
+        rm -f "$raw"
+        exit "$status"
+    - name: SAST - Semgrep, pinned rules, sanitized report
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$COMPONENT" in backend) rules=(python generic/secrets dockerfile) ;; frontend) rules=(javascript typescript generic/secrets dockerfile) ;; esac
+        config=(); for r in "${rules[@]}"; do config+=(--config "tools/semgrep-rules/$r"); done
+        raw="$RUNNER_TEMP/semgrep-raw.json"
+        status=0
+        tools/semgrep/bin/semgrep scan "${config[@]}" --metrics=off --disable-version-check --quiet \
+          --exclude node_modules --json --output "$raw" source || status=$?
+        if [ "$status" -ne 0 ]; then rm -f "$raw"; echo "SCANNER_ERROR semgrep exit=$status"; exit 20; fi
+        status=0
+        python3 ci-repo/ci/security_policy.py sast --report "$raw" --sanitized-output "reports/semgrep-$COMPONENT.json" \
+          --summary "reports/sast-summary-$COMPONENT.json" | tee "reports/sast-policy-$COMPONENT.txt" || status=$?
+        rm -f "$raw"
+        exit "$status"
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git -C source rev-parse HEAD)" = "$SHA"
+        git -C source diff --exit-code HEAD --
+        test -z "$(git -C source status --porcelain --untracked-files=no)"
+        echo GITLAB_SOURCE_PRESERVATION=PASS
+    - name: Upload security reports (verified redacted or sanitized only)
+      if: always()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: source-security-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: reports/
+        retention-days: 7
+        if-no-files-found: warn
+
+  images:
+    needs: [sonarcloud, source-security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [backend, frontend]
+    env:
+      COMPONENT: ${{ matrix.component }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        path: ci-repo
+    - name: Clone exact GitLab source
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$COMPONENT" in backend) sha="$BACKEND_SHA"; ai=na ;; frontend) sha="$FRONTEND_SHA"; ai="$FRONTEND_AI" ;; *) exit 1 ;; esac
+        grep -Eq '^(true|false|na)$' <<< "$ai"
+        { echo "SHA=$sha"; echo "AI=$ai"; echo "LOCAL=cloudguard-$COMPONENT:src-$sha-ai-$ai-gh$GITHUB_RUN_ID-a$GITHUB_RUN_ATTEMPT"; } >> "$GITHUB_ENV"
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main "https://gitlab.com/cloudguard-application/cloudguard-$COMPONENT.git" source
+        git -C source merge-base --is-ancestor "$sha" HEAD
+        git -C source checkout --quiet --detach "$sha"
+        test "$(git -C source rev-parse HEAD)" = "$sha"
+    - name: SAST review requirement of this run
+      shell: bash
+      run: |
+        set -euo pipefail
+        api() { curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "https://api.github.com/repos/$GITHUB_REPOSITORY/$1" -o "$2"; }
+        api "actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" artifacts.json
+        python3 ci-repo/ci/verify_run.py --artifact-only --artifacts artifacts.json --run-id "$GITHUB_RUN_ID" \
+          --artifact-name "source-security-$COMPONENT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" | tee sast-artifact.txt
+        bash ci-repo/ci/fetch_artifact.sh "$(sed -n 's/^ARTIFACT_ID=//p' sast-artifact.txt)" "$(sed -n 's/^ARTIFACT_DIGEST=//p' sast-artifact.txt)" sast
+        python3 - <<'PYTHON'
+        import json, os
+        s = json.load(open(f"sast/sast-summary-{os.environ['COMPONENT']}.json"))
+        assert isinstance(s["grave_count"], int) and (s["review_digest"] == "AUCUN") == (s["grave_count"] == 0)
+        with open(os.environ["GITHUB_ENV"], "a") as env:
+            env.write(f"SAST_GRAVE_COUNT={s['grave_count']}\nSAST_REVIEW_DIGEST={s['review_digest']}\n")
+        print(f"SAST_GRAVE_COUNT={s['grave_count']} SAST_REVIEW={s['review_digest']}")
+        PYTHON
+    - name: Pin base images by digest and build (BuildKit named contexts, single manifest)
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p image reports
+        mapfile -t bases < <(python3 ci-repo/ci/dockerfile_bases.py source/Dockerfile)
+        test "${#bases[@]}" -ge 1
+        contexts=(); : > reports/base-images.txt
+        for ref in "${bases[@]}"; do
+          docker buildx imagetools inspect --raw "$ref" > base-raw.json
+          digest="$(python3 ci-repo/ci/dockerfile_bases.py --platform-digest base-raw.json)"
+          repo="${ref%%:*}"
+          contexts+=(--build-context "$ref=docker-image://$repo@$digest")
+          echo "BASE_IMAGE $ref linux/amd64 $repo@$digest" | tee -a reports/base-images.txt
+        done
+        build_args=()
+        if [ "$COMPONENT" = frontend ]; then build_args=(--build-arg "VITE_CLOUDGUARD_AI_ENABLED=$AI"); fi
+        docker buildx build --progress=plain --load --platform linux/amd64 --provenance=false --sbom=false "${contexts[@]}" "${build_args[@]}" \
+          --label "org.opencontainers.image.revision=$SHA" \
+          --label "org.opencontainers.image.source=https://gitlab.com/cloudguard-application/cloudguard-$COMPONENT" \
+          --label "eu.cloudguard.ai-enabled=$AI" --label "eu.cloudguard.github-run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+          -t "$LOCAL" source 2>&1 | tee reports/build.log
+        # Every pinned base must appear as resolved by digest in the BuildKit log.
+        for ref in "${bases[@]}"; do
+          d="$(awk -v r="$ref" '$2==r {print $4}' reports/base-images.txt)"
+          grep -q "${d#*@}" reports/build.log || { echo "BASE_NOT_PINNED $ref"; exit 1; }
+        done
+        docker save -o "image/cloudguard-$COMPONENT.tar" "$LOCAL"
+        config="$(python3 ci-repo/ci/image_identity.py archive "image/cloudguard-$COMPONENT.tar")"
+        tar_sha="$(sha256sum "image/cloudguard-$COMPONENT.tar" | cut -d' ' -f1)"
+        { echo "CONFIG_DIGEST=$config"; echo "TAR_SHA256=$tar_sha"; } >> "$GITHUB_ENV"
+    - name: Container scanning - Trivy on the saved archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSL --retry 3 -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+        echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum -c -
+        tar -xzf trivy.tar.gz trivy
+        archive="image/cloudguard-$COMPONENT.tar"
+        ./trivy image --quiet --input "$archive" --scanners vuln --format json --output "reports/trivy-$COMPONENT.json" || { echo "SCANNER_ERROR trivy"; exit 20; }
+        ./trivy image --quiet --input "$archive" --format cyclonedx --output "reports/sbom-$COMPONENT.cdx.json" || { echo "SCANNER_ERROR trivy-sbom"; exit 20; }
+        ./trivy image --quiet --input "$archive" --scanners vuln --severity HIGH,CRITICAL --format table --output "reports/trivy-$COMPONENT-high-critical.txt" || { echo "SCANNER_ERROR trivy-table"; exit 20; }
+        test "$(sha256sum "$archive" | cut -d' ' -f1)" = "$TAR_SHA256"
+    - name: Vulnerability policy - blocks publication
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 ci-repo/ci/security_policy.py vulnerabilities --report "reports/trivy-$COMPONENT.json" \
+          --exceptions ci-repo/security/vulnerability-exceptions.json --summary "reports/policy-$COMPONENT.json" \
+          | tee "reports/vulnerability-policy-$COMPONENT.txt"
+    - name: Compress the scanned archive within the storage budget
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive="image/cloudguard-$COMPONENT.tar"
+        gzip -n -6 "$archive"
+        gz_sha="$(sha256sum "$archive.gz" | cut -d' ' -f1)"
+        size="$(stat -c %s "$archive.gz")"
+        test "$(gzip -dc "$archive.gz" | sha256sum | cut -d' ' -f1)" = "$TAR_SHA256"
+        echo "IMAGE_ARTIFACT_BYTES=$size limit=$MAX_IMAGE_ARTIFACT_BYTES"
+        if [ "$size" -gt "$MAX_IMAGE_ARTIFACT_BYTES" ]; then echo "STORAGE_BUDGET_EXCEEDED"; exit 1; fi
+        echo "GZ_SHA256=$gz_sha" >> "$GITHUB_ENV"
+    - name: Image identity record
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PYTHON'
+        import json, os
+        record = {k.lower(): os.environ[k] for k in ("COMPONENT", "SHA", "AI", "CONFIG_DIGEST", "TAR_SHA256", "GZ_SHA256")}
+        record |= {"github_run_id": os.environ["GITHUB_RUN_ID"], "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                   "local_tag": os.environ["LOCAL"], "vulnerability_policy": "PASS",
+                   "sast_grave_count": int(os.environ["SAST_GRAVE_COUNT"]), "sast_review_digest": os.environ["SAST_REVIEW_DIGEST"],
+                   "qualification_run": f"{os.environ['QUALIFICATION_RUN_ID']}-{os.environ['QUALIFICATION_RUN_ATTEMPT']}"}
+        json.dump(record, open("image/identity.json", "w"), indent=2, sort_keys=True)
+        print(json.dumps(record, indent=2, sort_keys=True))
+        PYTHON
+        {
+          echo "### $COMPONENT image ready for review"
+          echo "- config digest: \`$CONFIG_DIGEST\`"
+          echo "- SAST grave findings: $SAST_GRAVE_COUNT (sast_review=\`$SAST_REVIEW_DIGEST\`)"
+        } >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload the scanned image and its reports
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: image-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          image/
+          reports/
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
+    - name: Upload reports even when the policy fails
+      if: failure()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: image-reports-${{ matrix.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: reports/
+        retention-days: 7
+        if-no-files-found: warn
+
+  gitlab-status:
+    # Prepared, inactive: requires the repository variable GITLAB_STATUS_REPORTING=true
+    # and GitLab tokens approved by the owner (see STRATEGIE-IA-ET-TRACABILITE.md).
+    if: always() && vars.GITLAB_STATUS_REPORTING == 'true'
+    needs: [selftest, sonarcloud, source-security, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Report the result on the GitLab commits
+      shell: bash
+      env:
+        GITLAB_STATUS_TOKEN_BACKEND: ${{ secrets.GITLAB_STATUS_TOKEN_BACKEND }}
+        GITLAB_STATUS_TOKEN_FRONTEND: ${{ secrets.GITLAB_STATUS_TOKEN_FRONTEND }}
+        R_SELFTEST: ${{ needs.selftest.result }}
+        R_SONARCLOUD: ${{ needs.sonarcloud.result }}
+        R_SOURCE_SECURITY: ${{ needs.source-security.result }}
+        R_IMAGES: ${{ needs.images.result }}
+      run: |
+        set -euo pipefail
+        # success only if every mandatory job explicitly succeeded; skipped or unknown is a failure.
+        failed=0; cancelled=0
+        for r in "$R_SELFTEST" "$R_SONARCLOUD" "$R_SOURCE_SECURITY" "$R_IMAGES"; do
+          case "$r" in success) ;; cancelled) cancelled=1 ;; *) failed=1 ;; esac
+        done
+        if [ "$failed" = 1 ]; then state=failed; elif [ "$cancelled" = 1 ]; then state=canceled; else state=success; fi
+        echo "GITLAB_STATE=$state"
+        url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+        for pair in "backend:$BACKEND_SHA:cloudguard-application%2Fcloudguard-backend:GITLAB_STATUS_TOKEN_BACKEND" "frontend:$FRONTEND_SHA:cloudguard-application%2Fcloudguard-frontend:GITLAB_STATUS_TOKEN_FRONTEND"; do
+          IFS=: read -r component sha project var <<< "$pair"
+          token="${!var:-}"; test -n "$token" || { echo "No status token for $component"; continue; }
+          curl -fsS --retry 3 --max-time 30 -o /dev/null -X POST -H "PRIVATE-TOKEN: $token" \
+            --data-urlencode "state=$state" --data-urlencode "name=github/gl14-04-release-readiness" \
+            --data-urlencode "target_url=$url" --data-urlencode "description=GitHub Actions run $GITHUB_RUN_ID" \
+            "https://gitlab.com/api/v4/projects/$project/statuses/$sha"
+          echo "GITLAB_STATUS $component $sha $state"
+        done

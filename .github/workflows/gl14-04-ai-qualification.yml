@@ -1,0 +1,74 @@
+name: GL14.04 - CloudGuard AI qualification (prepared)
+# GL14.04-R1 / R08 - PREPARED, INACTIVE.
+# Runs only when the repository variable GL14_AI_QUALIFICATION == 'true' AND the secret
+# GITLAB_AI_READ_TOKEN exists. That token is a GitLab project access token on cloudguard-ai,
+# role Reporter, single scope read_repository, short expiry, created by the owner only.
+# The AI repository stays private: no source code in logs or artifacts, no image published here.
+'on':
+  workflow_dispatch:
+    inputs:
+      ai_sha:
+        description: Full SHA of cloudguard-ai on GitLab main
+        required: true
+permissions: {}
+concurrency:
+  group: gl14-04-ai-qualification
+  cancel-in-progress: false
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_ASKPASS: /bin/false
+  GIT_CONFIG_NOSYSTEM: '1'
+  AI_SHA: ${{ inputs.ai_sha }}
+jobs:
+  ai-tests:
+    if: vars.GL14_AI_QUALIFICATION == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+    - name: Read-only clone of the private AI repository
+      shell: bash
+      env:
+        GITLAB_AI_READ_TOKEN: ${{ secrets.GITLAB_AI_READ_TOKEN }}
+      run: |
+        set -euo pipefail
+        grep -Eq '^[0-9a-f]{40}$' <<< "$AI_SHA"
+        : "${GITLAB_AI_READ_TOKEN:?GITLAB_AI_READ_TOKEN absent - AI qualification not authorised}"
+        header="Authorization: Basic $(printf 'gl14-ai-read:%s' "$GITLAB_AI_READ_TOKEN" | base64 -w0)"
+        echo "::add-mask::$(printf 'gl14-ai-read:%s' "$GITLAB_AI_READ_TOKEN" | base64 -w0)"
+        # Header passed through the environment, never on the command line, never written to .git/config.
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://gitlab.com/.extraHeader GIT_CONFIG_VALUE_0="$header" \
+          git -c credential.helper= -c http.followRedirects=false clone --quiet --no-tags --single-branch --branch main \
+          https://gitlab.com/cloudguard-application/cloudguard-ai.git "$RUNNER_TEMP/ai"
+        git -C "$RUNNER_TEMP/ai" merge-base --is-ancestor "$AI_SHA" HEAD
+        git -C "$RUNNER_TEMP/ai" checkout --quiet --detach "$AI_SHA"
+        test "$(git -C "$RUNNER_TEMP/ai" rev-parse HEAD)" = "$AI_SHA"
+        if grep -qi extraheader <<< "$(git -C "$RUNNER_TEMP/ai" config --list --show-origin)"; then echo "credential persisted"; exit 1; fi
+        echo "AI_SOURCE=$AI_SHA"
+    - name: Same checks as the GitLab ai-tests job, inference disabled, no service token
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p reports
+        docker run --rm --network bridge -v "$RUNNER_TEMP/ai:/src:ro" -v "$PWD/reports:/reports" -w /tmp \
+          -e CLOUDGUARD_AI_INFERENCE_ENABLED=0 python:3.14-slim bash -euo pipefail -c '
+            cp -a /src /tmp/ai && cd /tmp/ai
+            unset CLOUDGUARD_AI_SERVICE_TOKEN CLOUDGUARD_AI_SERVICE_TOKEN_FILE
+            python -m pip install --quiet --disable-pip-version-check -r requirements-runtime.lock -r requirements-dev.txt
+            python -m pip check
+            python -m pytest -q --junitxml=/reports/ai-junit.xml
+            python - <<PY
+        import json
+        from app.main import app
+        assert app.openapi() == json.load(open("docs/openapi-v1.json")), "OpenAPI contract drift"
+        print("AI_OPENAPI_CONTRACT=PASS")
+        PY'
+    - name: Upload test report only (no source)
+      if: always()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: ai-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+        path: reports/ai-junit.xml
+        retention-days: 7
+        if-no-files-found: warn

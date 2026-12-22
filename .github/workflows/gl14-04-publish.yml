@@ -1,0 +1,166 @@
+name: GL14.04 - CloudGuard image publication
+# GL14.04-R2 - publication separated from build and scan.
+#   - Manual dispatch only, by the repository owner, from main.
+#   - Human validation: the owner types the exact config digest shown by release readiness, the SAST
+#     review acknowledgement (AUCUN, or the review digest when grave findings exist) and the
+#     confirmation phrase (GitHub Free private repositories offer no required reviewers).
+#   - Provenance: the readiness run must be a workflow_dispatch run on main whose workflow file is
+#     byte-for-byte the reviewed one (blob SHA pinned below); the artifact is fetched by id and its
+#     sha256 digest verified before extraction.
+#   - Immutable tag src-<sha40>-ai-<flag>-gh<run>-a<attempt>; never latest; existing tag refused.
+#   - No deployment, no migration, no production access.
+'on':
+  workflow_dispatch:
+    inputs:
+      readiness_run_id:
+        description: Run ID of "GL14.04 - CloudGuard release readiness"
+        required: true
+      readiness_run_attempt:
+        description: Exact attempt of that run
+        required: true
+        default: '1'
+      component:
+        description: Image to publish
+        type: choice
+        options: [backend, frontend]
+        required: true
+      approved_config_digest:
+        description: Config digest approved from the readiness summary (sha256:...)
+        required: true
+      sast_review:
+        description: AUCUN, or the SAST review digest shown by readiness after reviewing grave findings
+        required: true
+        default: AUCUN
+      confirmation:
+        description: Type PUBLIER-GITLAB-REGISTRY
+        required: true
+permissions: {}
+concurrency:
+  group: gl14-04-publish-${{ inputs.component }}
+  cancel-in-progress: false
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  BACKEND_SHA: 79597f4d061757536262300b058fe5f3cdd94985
+  FRONTEND_SHA: 34bd84e673932312ed112a379a07e7e0915cbd85
+  READINESS_WORKFLOW_PATH: .github/workflows/gl14-04-release-readiness.yml
+  READINESS_WORKFLOW_NAME: GL14.04 - CloudGuard release readiness
+  READINESS_WORKFLOW_BLOB: 91979aa8dd0a9bc40a1f0734e6389a655029e5c4
+  RUN_ID: ${{ inputs.readiness_run_id }}
+  RUN_ATTEMPT: ${{ inputs.readiness_run_attempt }}
+  COMPONENT: ${{ inputs.component }}
+  APPROVED: ${{ inputs.approved_config_digest }}
+  SAST_ACK: ${{ inputs.sast_review }}
+jobs:
+  publish:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main' && inputs.confirmation == 'PUBLIER-GITLAB-REGISTRY'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        path: ci-repo
+    - name: Inputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        grep -Eq '^[0-9]{1,20}$' <<< "$RUN_ID"
+        grep -Eq '^[0-9]{1,3}$' <<< "$RUN_ATTEMPT"
+        grep -Eq '^(backend|frontend)$' <<< "$COMPONENT"
+        grep -Eq '^sha256:[0-9a-f]{64}$' <<< "$APPROVED"
+        grep -Eq '^(AUCUN|[0-9a-f]{16})$' <<< "$SAST_ACK"
+    - name: Verify the readiness run and fetch exactly its image artifact (GitHub API)
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$COMPONENT" in backend) sha="$BACKEND_SHA" ;; frontend) sha="$FRONTEND_SHA" ;; esac
+        api() { curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "https://api.github.com/repos/$GITHUB_REPOSITORY/$1" -o "$2"; }
+        api "actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" run.json
+        head="$(python3 -c 'import json; print(json.load(open("run.json"))["head_sha"])')"
+        grep -Eq '^[0-9a-f]{40}$' <<< "$head"
+        api "contents/$READINESS_WORKFLOW_PATH?ref=$head" workflow.json
+        api "compare/main...$head" compare.json
+        api "actions/runs/$RUN_ID/artifacts?per_page=100" artifacts.json
+        python3 ci-repo/ci/verify_run.py --run run.json --artifacts artifacts.json --workflow-content workflow.json --compare compare.json \
+          --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" --repo "$GITHUB_REPOSITORY" \
+          --workflow-path "$READINESS_WORKFLOW_PATH" --workflow-name "$READINESS_WORKFLOW_NAME" --workflow-blob-sha "$READINESS_WORKFLOW_BLOB" \
+          --artifact-name "image-$COMPONENT-$RUN_ID-$RUN_ATTEMPT" --require "${COMPONENT^^}_SHA: $sha" | tee verification.txt
+        bash ci-repo/ci/fetch_artifact.sh "$(sed -n 's/^ARTIFACT_ID=//p' verification.txt)" "$(sed -n 's/^ARTIFACT_DIGEST=//p' verification.txt)" scanned
+        echo "SHA=$sha" >> "$GITHUB_ENV"
+    - name: Identity of the archive versus the approval
+      shell: bash
+      run: |
+        set -euo pipefail
+        gz="scanned/image/cloudguard-$COMPONENT.tar.gz"
+        record=scanned/image/identity.json
+        test -f "$gz" && test -f "$record"
+        gz_expected="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gz_sha256"])' "$record")"
+        test "$(sha256sum "$gz" | cut -d' ' -f1)" = "$gz_expected"
+        gzip -dc "$gz" > "$RUNNER_TEMP/image.tar"
+        archive="$RUNNER_TEMP/image.tar"
+        archive_digest="$(python3 ci-repo/ci/image_identity.py archive "$archive")"
+        tar_sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+        tag="$(python3 ci-repo/ci/release_record.py check --record "$record" --component "$COMPONENT" --sha "$SHA" \
+          --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" --approved-digest "$APPROVED" --tar-sha256 "$tar_sha" \
+          --archive-digest "$archive_digest" --sast-ack "$SAST_ACK" | sed -n 's/^IMMUTABLE_TAG=//p')"
+        test -n "$tag"
+        ai="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ai"])' "$record")"
+        local_tag="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["local_tag"])' "$record")"
+        repo="registry.gitlab.com/cloudguard-application/cloudguard-$COMPONENT/cloudguard-$COMPONENT"
+        { echo "AI=$ai"; echo "ARCHIVE=$archive"; echo "LOCAL_TAG=$local_tag"; echo "REPO=$repo"; echo "TAG=$tag"; } >> "$GITHUB_ENV"
+        echo "IMAGE_TO_PUBLISH=$repo:$tag config=$archive_digest"
+    - name: Load the scanned archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker load -i "$ARCHIVE"
+        id="$(docker image inspect --format '{{.Id}}' "$LOCAL_TAG")"
+        echo "LOADED_IMAGE_ID=$id"
+        test "$id" = "$APPROVED"
+        docker tag "$LOCAL_TAG" "$REPO:$TAG"
+    - name: Publish under the immutable tag and verify the registry manifest
+      shell: bash
+      env:
+        REGISTRY_USER: ${{ secrets.GITLAB_REGISTRY_USER }}
+        REGISTRY_TOKEN: ${{ secrets.GITLAB_REGISTRY_TOKEN }}
+      run: |
+        set -euo pipefail
+        : "${REGISTRY_USER:?GITLAB_REGISTRY_USER manquant}" "${REGISTRY_TOKEN:?GITLAB_REGISTRY_TOKEN manquant}"
+        export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish"
+        mkdir -p "$DOCKER_CONFIG"
+        trap 'docker logout registry.gitlab.com >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+        printf '%s' "$REGISTRY_TOKEN" | docker login registry.gitlab.com -u "$REGISTRY_USER" --password-stdin
+        case "$TAG" in latest|*latest*) echo 'latest tag refused'; exit 2 ;; esac
+        if out="$(docker buildx imagetools inspect --raw "$REPO:$TAG" 2>&1)"; then
+          echo "TAG_ALREADY_EXISTS=$REPO:$TAG - publication refused (immutability)"; exit 2
+        elif ! grep -qiE 'not found|manifest unknown' <<< "$out"; then
+          echo "REGISTRY_CHECK_ERROR"; exit 20
+        fi
+        docker push "$REPO:$TAG"
+        docker buildx imagetools inspect --raw "$REPO:$TAG" > manifest.json
+        digest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
+        python3 ci-repo/ci/image_identity.py manifest manifest.json --expect "$APPROVED"
+        docker buildx imagetools inspect --raw "$REPO@$digest" | cmp - manifest.json
+        echo "MANIFEST_DIGEST=$digest" >> "$GITHUB_ENV"
+        echo "PUBLISHED=$REPO@$digest tag=$TAG config=$APPROVED"
+    - name: GitLab release files
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 ci-repo/ci/release_record.py files --out release --repository "$REPO" --manifest-digest "$MANIFEST_DIGEST" \
+          --sha "$SHA" --pipeline "gh$RUN_ID-a$RUN_ATTEMPT" --ai "$AI" --component "$COMPONENT"
+        cp manifest.json release/registry-manifest.json
+        { echo "tag=$TAG"; echo "config_digest=$APPROVED"; echo "sast_review=$SAST_ACK"; echo "readiness_run=$RUN_ID-$RUN_ATTEMPT"; echo "publish_run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; echo "production_change=NOT_RUN"; } > release/publication.txt
+        cat release/*.txt
+    - name: Upload release files
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: release-${{ inputs.component }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: release/
+        retention-days: 30
+        if-no-files-found: error
