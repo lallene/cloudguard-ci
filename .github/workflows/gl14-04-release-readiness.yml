@@ -35,11 +35,11 @@ env:
   GIT_TERMINAL_PROMPT: '0'
   GIT_ASKPASS: /bin/false
   GIT_CONFIG_NOSYSTEM: '1'
-  BACKEND_SHA: 79597f4d061757536262300b058fe5f3cdd94985
-  FRONTEND_SHA: 34bd84e673932312ed112a379a07e7e0915cbd85
+  BACKEND_SHA: 60dd81e1b146b9ca2dd958534ae21c02cfa7fa7f
+  FRONTEND_SHA: 6cf3427083577250e4dcf199ef1ffce91d0a3ae5
   QUALIFICATION_WORKFLOW_PATH: .github/workflows/gl14-04-qualification.yml
   QUALIFICATION_WORKFLOW_NAME: GL14.04 - CloudGuard qualification
-  QUALIFICATION_WORKFLOW_BLOB: 5c77318333567d7fd7d4225530da78138fddc69d
+  QUALIFICATION_WORKFLOW_BLOB: 26c92109bca13332d69cc4b383f52aa2a75a1dfc
   QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id || '51062402302' }}
   QUALIFICATION_RUN_ATTEMPT: ${{ inputs.qualification_run_attempt || '1' }}
   FRONTEND_AI: ${{ inputs.frontend_ai || 'true' }}
@@ -414,6 +414,43 @@ jobs:
         config="$(python3 ci-repo/ci/image_identity.py archive "image/cloudguard-$COMPONENT.tar")"
         tar_sha="$(sha256sum "image/cloudguard-$COMPONENT.tar" | cut -d' ' -f1)"
         { echo "CONFIG_DIGEST=$config"; echo "TAR_SHA256=$tar_sha"; } >> "$GITHUB_ENV"
+    - name: Smoke test and installed versions of the built image
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$COMPONENT" = backend ]; then
+          docker run -i --rm --network none --entrypoint python "$LOCAL" - <<'PY' | tee reports/installed-versions.txt
+        import importlib.metadata as md, importlib.util as u, sys
+        runtime = ("fastapi", "uvicorn", "sqlalchemy", "psycopg", "alembic", "jwt", "argon2", "cryptography", "httpx")
+        tools = ("setuptools", "pkg_resources", "pip", "wheel")
+        missing = [m for m in runtime if u.find_spec(m) is None]
+        present = [m for m in tools if u.find_spec(m) is not None]
+        print("RUNTIME_MODULES_MISSING=" + ",".join(missing))
+        print("INSTALL_TOOLS_PRESENT=" + ",".join(present))
+        for name in sorted({d.metadata["Name"].lower() + "==" + d.version for d in md.distributions()}):
+            print("PYPKG " + name)
+        sys.exit(1 if missing or present else 0)
+        PY
+          heads="$(docker run --rm --network none --entrypoint python "$LOCAL" -m alembic heads)"
+          echo "ALEMBIC_HEADS=$heads" | tee -a reports/installed-versions.txt
+          grep -Eq '^0006 \(head\)$' <<< "$heads"
+        else
+          docker run --rm --add-host backend:127.0.0.1 --entrypoint sh "$LOCAL" -c '
+            set -eu
+            for p in busybox busybox-binsh ssl_client; do
+              v="$(apk info -e -v "$p" | sed "s/^$p-//")"
+              echo "APK $p $v"
+              [ "$(apk version -t "$v" 1.37.0-r35)" != "<" ] || { echo "VULNERABLE_VERSION $p $v"; exit 1; }
+            done
+            nginx -t 2>&1' | tee reports/installed-versions.txt
+          cid="$(docker run -d --rm --add-host backend:127.0.0.1 -p 127.0.0.1:18080:80 "$LOCAL")"
+          trap 'docker stop "$cid" >/dev/null 2>&1 || true' EXIT
+          code=000
+          for _ in $(seq 1 20); do code="$(curl -s -o page.html -w '%{http_code}' http://127.0.0.1:18080/ || true)"; [ "$code" = 200 ] && break; sleep 1; done
+          echo "FRONTEND_HTTP=$code" | tee -a reports/installed-versions.txt
+          test "$code" = 200
+          grep -qi '<html' page.html
+        fi
     - name: Container scanning - Trivy on the saved archive
       shell: bash
       run: |
