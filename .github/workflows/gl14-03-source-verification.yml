@@ -1,0 +1,47 @@
+name: GL14.03 - GitLab source verification
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: gl14-03-source-verification
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_ASKPASS: /bin/false
+      GIT_CONFIG_NOSYSTEM: "1"
+      GIT_CONFIG_GLOBAL: /dev/null
+    steps:
+      - name: Verify the two canonical main references
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+
+          verify_main() {
+            local component="$1" expected="$2" actual
+            actual="$(git -c credential.helper= -c http.followRedirects=false ls-remote --exit-code \
+              "https://gitlab.com/cloudguard-application/cloudguard-${component}.git" refs/heads/main)"
+            if [[ "$actual" != "$expected"$'\trefs/heads/main' ]]; then
+              printf 'MAIN_REFERENCE_MISMATCH=%s\n' "$component" >&2
+              exit 1
+            fi
+            printf '%s_MAIN_SHA=%s\n' "$component" "$expected"
+          }
+
+          verify_main backend 79597f4d061757536262300b058fe5f3cdd94985
+          verify_main frontend 34bd84e673932312ed112a379a07e7e0915cbd85
+
+          printf '%s\n' \
+            'GL14_03A_PUBLIC_SOURCE_LINK=PASS' \
+            'SOURCE_CHECKOUT=NOT_RUN' \
+            'GITLAB_WRITE=NOT_RUN' \
+            'REGISTRY_PUSH=NOT_RUN' \
+            'PRODUCTION_CHANGE=NOT_RUN'
