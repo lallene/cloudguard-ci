@@ -1,5 +1,5 @@
 name: GL14.04 - CloudGuard release readiness
-# GL14.04-R2. Follows "GL14.04 - CloudGuard qualification" without repeating its tests.
+# GL14.04-R2 (corrections after run 51086372577). Follows "GL14.04 - CloudGuard qualification" without repeating its tests.
 #   - Runners pinned to ubuntu-24.04 (Python 3.12, the target of ci/semgrep-requirements.txt).
 #   - Provenance: run, attempt, branch, workflow blob SHA (recomputed), run commit in main history,
 #     artifact origin (run, commit, repository) and artifact sha256 digest, all checked via the API.
@@ -35,7 +35,6 @@ env:
   GIT_TERMINAL_PROMPT: '0'
   GIT_ASKPASS: /bin/false
   GIT_CONFIG_NOSYSTEM: '1'
-  GIT_CONFIG_GLOBAL: /dev/null
   BACKEND_SHA: 79597f4d061757536262300b058fe5f3cdd94985
   FRONTEND_SHA: 34bd84e673932312ed112a379a07e7e0915cbd85
   QUALIFICATION_WORKFLOW_PATH: .github/workflows/gl14-04-qualification.yml
@@ -201,7 +200,8 @@ jobs:
         task = json.load(open("task.json"))["task"]
         assert task["status"] == "SUCCESS", task["status"]
         assert task["componentKey"] == os.environ["PROJECT_KEY"], task["componentKey"]
-        assert task.get("branch") == "main" and task.get("branchType") == "BRANCH", (task.get("branch"), task.get("branchType"))
+        # SonarCloud reports the main long-lived branch as LONG (SonarQube: BRANCH); short-lived and PR analyses are refused.
+        assert task.get("branch") == "main" and task.get("branchType") in ("BRANCH", "LONG"), (task.get("branch"), task.get("branchType"))
         found = [a for a in json.load(open("analyses.json"))["analyses"] if a["key"] == task["analysisId"]]
         assert len(found) == 1 and found[0].get("revision") == os.environ["SHA"], found
         open(os.environ["GITHUB_ENV"], "a").write(f"ANALYSIS_ID={task['analysisId']}\n")
