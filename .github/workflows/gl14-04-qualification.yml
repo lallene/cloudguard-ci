@@ -1,0 +1,488 @@
+name: GL14.04 - CloudGuard qualification
+'on':
+  workflow_dispatch: {}
+permissions: {}
+concurrency:
+  group: gl14-04-qualification
+  cancel-in-progress: false
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_ASKPASS: /bin/false
+  GIT_CONFIG_NOSYSTEM: '1'
+  GIT_CONFIG_GLOBAL: /dev/null
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: python:3.13-slim
+    env:
+      CLOUDGUARD_AI_ENABLED: 'false'
+      PYTHONDONTWRITEBYTECODE: '1'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cloudguard_ci
+          POSTGRES_DB: cloudguard_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: --health-cmd "pg_isready -U cloudguard_ci -d cloudguard_ci" --health-interval 5s --health-timeout 5s --health-retries
+          15
+      monitoring-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cloudguard_ia17_qualification
+          POSTGRES_DB: cloudguard_ia17_qualification
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: --health-cmd "pg_isready -U cloudguard_ia17_qualification -d cloudguard_ia17_qualification" --health-interval
+          5s --health-timeout 5s --health-retries 15
+    steps:
+    - name: Install qualification system packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        apt-get update
+        apt-get install -y --no-install-recommends git ca-certificates postgresql-client socat
+        rm -rf /var/lib/apt/lists/*
+    - name: Clone exact GitLab backend
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = refs/heads/main
+        test ! -e source
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-backend.git source
+        test "$(git -C source rev-parse HEAD)" = 79597f4d061757536262300b058fe5f3cdd94985
+        printf '%s\n' 'GITLAB_SOURCE_SHA=79597f4d061757536262300b058fe5f3cdd94985'
+    - name: Install qualification dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install -r requirements.txt
+        python -m pip install coverage==7.10.7
+        python -m pip check
+      working-directory: source
+    - name: pytest - offline regression
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p reports/coverage-data
+        python -m coverage run -m pytest -v
+      working-directory: source
+      env:
+        RUN_DB_TESTS: '0'
+        RUN_ANALYTICS_PRIVILEGE_TESTS: '0'
+        COVERAGE_FILE: reports/coverage-data/.coverage.pytest
+        RUN_MONITORING_DB_TESTS: '0'
+    - name: Alembic, PostgreSQL, analytics privileges and seed idempotence
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p reports/coverage-data
+        python -m coverage run --append -m alembic upgrade head
+        python scripts/verify_alembic_head.py
+        alembic check
+        psql -v ON_ERROR_STOP=1 -h postgres -U cloudguard_ci -d cloudguard_ci -c "CREATE ROLE analytics_reader_ci LOGIN" -c "CREATE ROLE analytics_audit_ci LOGIN"
+        psql -v ON_ERROR_STOP=1 -h postgres -U cloudguard_ci -d cloudguard_ci -v analytics_reader_role=analytics_reader_ci -v analytics_audit_role=analytics_audit_ci -f scripts/provision_analytics_role.sql
+        python -m coverage run --append -m pytest -v
+        python -m coverage run --append -m alembic downgrade base
+        python -m coverage run --append -m alembic upgrade head
+        python scripts/verify_alembic_head.py
+        python - <<'PYTHON'
+        import hashlib
+        import os
+        import secrets
+        import subprocess
+        import sys
+
+        from sqlalchemy import text
+        from argon2 import extract_parameters
+        from argon2.low_level import Type
+
+        from app.core.database import get_engine
+        from app.core.security import verify_password
+
+        sys.path.insert(0, "scripts")
+        from verify_alembic_head import expected_head
+
+        target = "cloudguard_ci"
+
+        # R1 : head unique du graphe Alembic (erreur explicite sinon).
+        expected_revision = expected_head()
+
+        expected = {
+            "utilisateur": 4,
+            "service": 5,
+            "incident": 12,
+            "historique": 21,
+        }
+
+        engine = get_engine()
+
+        assert engine.url.host == "postgres"
+        assert engine.url.port == 5432
+        assert engine.url.database == target
+        assert engine.url.username == target
+
+        assert os.environ.get("ALLOW_DEMO_SEED") == "true"
+        assert os.environ.get("DEMO_SEED_ALLOWED_DATABASE") == target
+
+        def snapshot(empty=False):
+            digest = hashlib.sha256()
+
+            with engine.connect() as conn:
+                database, user = conn.execute(
+                    text("SELECT current_database(), current_user")
+                ).one()
+
+                assert database == target
+                assert user == target
+
+                revision = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+
+                assert revision == expected_revision, (
+                    f"alembic_version={revision} "
+                    f"head attendu={expected_revision}"
+                )
+
+                for table, count in expected.items():
+                    rows = conn.execute(text(
+                        f"SELECT row_to_json(t)::text "
+                        f"FROM public.{table} t ORDER BY 1"
+                    )).scalars().all()
+
+                    assert len(rows) == (0 if empty else count)
+
+                    digest.update(table.encode())
+
+                    for row in rows:
+                        digest.update(row.encode())
+                        digest.update(bytes([10]))
+
+            return digest.hexdigest()
+
+        snapshot(empty=True)
+
+        print("CI_INITIAL_EMPTY_DATABASE=PASS")
+
+        credential = secrets.token_urlsafe(24)
+
+        child_env = os.environ.copy()
+        child_env["DEMO_USER_PASSWORD"] = credential
+
+        def run_seed():
+            result = subprocess.run(
+                [sys.executable, "scripts/seed_demo_data.py"],
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+            output = result.stdout + result.stderr
+
+            if credential in output or "$argon2id$" in output:
+                raise RuntimeError("Sensitive seed output detected")
+
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Seed failed: exit={result.returncode}. "
+                    "Output withheld."
+                )
+
+            return output
+
+        try:
+            run_seed()
+
+            first = snapshot()
+
+            print("CI_FIRST_SEED=PASS")
+
+            with engine.connect() as conn:
+                hashes = conn.execute(text(
+                    "SELECT mot_de_passe_hash "
+                    "FROM public.utilisateur"
+                )).scalars().all()
+
+            assert len(hashes) == 4
+            assert len(set(hashes)) == 4
+
+            salts = set()
+
+            for password_hash in hashes:
+                assert extract_parameters(
+                    password_hash
+                ).type == Type.ID
+
+                salts.add(password_hash.split("$")[4])
+
+                assert verify_password(
+                    credential, password_hash
+                )
+
+            assert len(salts) == 4
+
+            print("CI_ARGON2ID_HASHES=PASS")
+            print("CI_DISTINCT_HASHES=4/4")
+            print("CI_DISTINCT_SALTS=4/4")
+
+            second_output = run_seed()
+
+            assert "Aucune modification" in second_output
+
+            second = snapshot()
+
+            assert first == second
+
+            print("CI_SECOND_SEED=PASS")
+            print("CI_SEED_IDEMPOTENCE=PASS")
+            print("CI_PASSWORD_HASHES_PRESERVED=PASS")
+            print("CI_NO_SECRET_DISCLOSURE=PASS")
+
+            for table, count in expected.items():
+                print(f"{table}: {count}/{count} PASS")
+
+            print("CI_SEED_VOLUMES=PASS")
+
+        finally:
+            child_env.pop("DEMO_USER_PASSWORD", None)
+            engine.dispose()
+
+        PYTHON
+
+        python scripts/check_database.py
+      working-directory: source
+      env:
+        COVERAGE_FILE: reports/coverage-data/.coverage.alembic
+        DB_HOST: postgres
+        DB_PORT: '5432'
+        DB_NAME: cloudguard_ci
+        DB_USER: cloudguard_ci
+        DB_PASSWORD: ''
+        RUN_DB_TESTS: '1'
+        RUN_MONITORING_DB_TESTS: '0'
+        ALLOW_DEMO_SEED: 'true'
+        DEMO_SEED_ALLOWED_DATABASE: cloudguard_ci
+        RUN_ANALYTICS_PRIVILEGE_TESTS: '1'
+        ANALYTICS_TEST_READER_URL: postgresql+psycopg://analytics_reader_ci@postgres:5432/cloudguard_ci
+        ANALYTICS_TEST_AUDIT_URL: postgresql+psycopg://analytics_audit_ci@postgres:5432/cloudguard_ci
+    - name: Monitoring - dedicated real PostgreSQL
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p reports/coverage-data
+        set -eu
+        socat TCP4-LISTEN:15432,bind=127.0.0.1,reuseaddr,fork TCP:monitoring-postgres:5432 &
+        proxy_pid=$!
+        trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT
+        for i in $(seq 1 40); do
+          if pg_isready -h 127.0.0.1 -p 15432 -U "$DB_USER" -d "$DB_NAME"; then
+            break
+          fi
+          sleep 2
+        done
+        kill -0 "$proxy_pid"
+        pg_isready -h 127.0.0.1 -p 15432 -U "$DB_USER" -d "$DB_NAME"
+        python -m coverage run --append -m alembic upgrade head
+        python scripts/verify_alembic_head.py
+        alembic check
+        mkdir -p reports
+        python -m coverage run --append -m pytest -q --tb=short \
+          tests/test_monitoring_persistence.py \
+          tests/test_monitoring_collector_realdb.py \
+          tests/test_monitoring_network_collector_realdb.py \
+          tests/test_monitoring_heartbeat.py \
+          tests/test_monitoring_read_realdb.py \
+          tests/test_monitoring_read_scopes_realdb.py \
+          tests/test_monitoring_read_history_realdb.py \
+          --junitxml=reports/monitoring-realdb.xml
+        python -c "import xml.etree.ElementTree as ET; suites=list(ET.parse('reports/monitoring-realdb.xml').getroot().iter('testsuite')); assert sum(int(s.get('tests',0)) for s in suites)>0; assert all(int(s.get(k,0))==0 for s in suites for k in ('failures','errors','skipped'))"
+      working-directory: source
+      env:
+        COVERAGE_FILE: reports/coverage-data/.coverage.monitoring
+        DB_HOST: 127.0.0.1
+        DB_PORT: '15432'
+        DB_NAME: cloudguard_ia17_qualification
+        DB_USER: cloudguard_ia17_qualification
+        DB_PASSWORD: ''
+        RUN_MONITORING_DB_TESTS: '1'
+        RUN_DB_TESTS: '0'
+        RUN_ANALYTICS_PRIVILEGE_TESTS: '0'
+        CLOUDGUARD_AI_ENABLED: 'false'
+    - name: Combine all three coverage files
+      shell: bash
+      run: |
+        set -euo pipefail
+        test -s reports/coverage-data/.coverage.pytest
+        test -s reports/coverage-data/.coverage.alembic
+        test -s reports/coverage-data/.coverage.monitoring
+        python -m coverage combine reports/coverage-data
+        python -m coverage xml -o reports/coverage.xml
+        test -s reports/coverage.xml
+      working-directory: source
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 79597f4d061757536262300b058fe5f3cdd94985
+        git diff --exit-code HEAD --
+        test -z "$(git status --porcelain --untracked-files=no)"
+        printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
+      working-directory: source
+    - name: Record qualification context
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p reports
+        printf '%s\n' 'component=backend' 'gitlab_sha=79597f4d061757536262300b058fe5f3cdd94985' "github_run_id=$GITHUB_RUN_ID" "github_run_attempt=$GITHUB_RUN_ATTEMPT" 'production_change=NOT_RUN' > reports/qualification-context.txt
+      working-directory: source
+    - name: Upload qualification evidence
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: backend-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          source/reports/coverage.xml
+          source/reports/monitoring-realdb.xml
+          source/reports/qualification-context.txt
+        retention-days: 7
+        if-no-files-found: error
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    container:
+      image: node:24
+    steps:
+    - name: Clone exact GitLab frontend
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = refs/heads/main
+        test ! -e source
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-frontend.git source
+        test "$(git -C source rev-parse HEAD)" = 34bd84e673932312ed112a379a07e7e0915cbd85
+        printf '%s\n' 'GITLAB_SOURCE_SHA=34bd84e673932312ed112a379a07e7e0915cbd85'
+    - name: Install locked frontend dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        npm ci
+      working-directory: source
+    - name: Lint and typecheck
+      shell: bash
+      run: |
+        set -euo pipefail
+        npm run lint
+        npm run typecheck
+      working-directory: source
+    - name: Frontend regression and LCOV
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p coverage
+        ./node_modules/.bin/tsx --tsconfig tsconfig.test.json --test --experimental-test-coverage --test-coverage-exclude="src/**/*.test.ts" --test-coverage-exclude="src/**/*.test.tsx" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info "src/**/*.test.ts" "src/**/*.test.tsx"
+        test -s coverage/lcov.info
+      working-directory: source
+    - name: Build default and AI-enabled production bundles
+      shell: bash
+      run: |
+        set -euo pipefail
+        VITE_CLOUDGUARD_AI_ENABLED=false npm run build
+        VITE_CLOUDGUARD_AI_ENABLED=true npm run build
+        test -s dist/index.html
+      working-directory: source
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 34bd84e673932312ed112a379a07e7e0915cbd85
+        git diff --exit-code HEAD --
+        test -z "$(git status --porcelain --untracked-files=no)"
+        printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
+      working-directory: source
+    - name: Record qualification context
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p coverage
+        printf '%s\n' 'component=frontend' 'gitlab_sha=34bd84e673932312ed112a379a07e7e0915cbd85' "github_run_id=$GITHUB_RUN_ID" "github_run_attempt=$GITHUB_RUN_ATTEMPT" 'production_change=NOT_RUN' > coverage/qualification-context.txt
+      working-directory: source
+    - name: Upload qualification evidence
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: frontend-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          source/coverage/lcov.info
+          source/coverage/qualification-context.txt
+        retention-days: 7
+        if-no-files-found: error
+  release-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: python:3.12-slim
+    steps:
+    - name: Install Git
+      shell: bash
+      run: |
+        set -euo pipefail
+        apt-get update
+        apt-get install -y --no-install-recommends git ca-certificates
+        rm -rf /var/lib/apt/lists/*
+    - name: Clone exact GitLab backend
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = refs/heads/main
+        test ! -e backend
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-backend.git backend
+        test "$(git -C backend rev-parse HEAD)" = 79597f4d061757536262300b058fe5f3cdd94985
+        printf '%s\n' 'GITLAB_SOURCE_SHA=79597f4d061757536262300b058fe5f3cdd94985'
+    - name: Clone exact GitLab frontend
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = refs/heads/main
+        test ! -e frontend
+        git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-frontend.git frontend
+        test "$(git -C frontend rev-parse HEAD)" = 34bd84e673932312ed112a379a07e7e0915cbd85
+        printf '%s\n' 'GITLAB_SOURCE_SHA=34bd84e673932312ed112a379a07e7e0915cbd85'
+    - name: Backend build and dependency validation
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install -r requirements.txt
+        python -m pip check
+        python -m compileall -q app
+      working-directory: backend
+    - name: Backend pinned deploy contract
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m unittest discover -s scripts -p 'test_cloudguard_deploy_pinned.py' -v
+      working-directory: backend
+    - name: Frontend pinned deploy contract
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m unittest discover -s scripts -p 'test_cloudguard_deploy_pinned.py' -v
+      working-directory: frontend
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 79597f4d061757536262300b058fe5f3cdd94985
+        git diff --exit-code HEAD --
+        test -z "$(git status --porcelain --untracked-files=no)"
+        printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
+      working-directory: backend
+    - name: Verify source preservation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 34bd84e673932312ed112a379a07e7e0915cbd85
+        git diff --exit-code HEAD --
+        test -z "$(git status --porcelain --untracked-files=no)"
+        printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
+      working-directory: frontend
