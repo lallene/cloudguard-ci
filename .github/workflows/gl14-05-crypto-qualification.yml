@@ -52,3 +52,16 @@ jobs:
 
           echo TAMPERED_MANIFEST_REJECTION=PASS
           echo GITHUB_CRYPTO_QUALIFICATION=PASS
+
+          OUT="$RUNNER_TEMP/crypto-test-vector"
+          mkdir -m 700 "$OUT"
+          cp release.json release.sig public.pem "$OUT/"
+          (cd "$OUT" && sha256sum release.json release.sig public.pem > SHA256SUMS)
+
+      - name: Upload public test vector
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: crypto-test-vector
+          path: ${{ runner.temp }}/crypto-test-vector/
+          if-no-files-found: error
+          retention-days: 1
