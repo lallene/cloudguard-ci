@@ -41,10 +41,10 @@ concurrency:
 env:
   GIT_TERMINAL_PROMPT: '0'
   BACKEND_SHA: 60dd81e1b146b9ca2dd958534ae21c02cfa7fa7f
-  FRONTEND_SHA: 6cf3427083577250e4dcf199ef1ffce91d0a3ae5
+  FRONTEND_SHA: 5b1c323feed8b7ce46aa8543dbe116ffc4275473
   READINESS_WORKFLOW_PATH: .github/workflows/gl14-04-release-readiness.yml
   READINESS_WORKFLOW_NAME: GL14.04 - CloudGuard release readiness
-  READINESS_WORKFLOW_BLOB: 61cc11238215218f66f1bb8e8d98e92e77faa3d0
+  READINESS_WORKFLOW_BLOB: 1190fd09f7600078b161d9821f0bb436a35f6303
   RUN_ID: ${{ inputs.readiness_run_id }}
   RUN_ATTEMPT: ${{ inputs.readiness_run_attempt }}
   COMPONENT: ${{ inputs.component }}
