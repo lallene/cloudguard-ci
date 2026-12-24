@@ -17,7 +17,7 @@ name: GL14.04 - CloudGuard release readiness
       qualification_run_id:
         description: Run ID of the official GL14.04 qualification workflow
         required: true
-        default: '51111979672'
+        default: '51685284318'
       qualification_run_attempt:
         description: Exact attempt of that run
         required: true
@@ -40,7 +40,7 @@ env:
   QUALIFICATION_WORKFLOW_PATH: .github/workflows/gl14-04-qualification.yml
   QUALIFICATION_WORKFLOW_NAME: GL14.04 - CloudGuard qualification
   QUALIFICATION_WORKFLOW_BLOB: dfce771fe2857af42b68fce3482167908012d1a2
-  QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id || '51111979672' }}
+  QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id || '51685284318' }}
   QUALIFICATION_RUN_ATTEMPT: ${{ inputs.qualification_run_attempt || '1' }}
   FRONTEND_AI: ${{ inputs.frontend_ai || 'true' }}
   SONAR_HOST_URL: https://sonarcloud.io
