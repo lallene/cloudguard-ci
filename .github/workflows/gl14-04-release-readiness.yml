@@ -36,10 +36,10 @@ env:
   GIT_ASKPASS: /bin/false
   GIT_CONFIG_NOSYSTEM: '1'
   BACKEND_SHA: 60dd81e1b146b9ca2dd958534ae21c02cfa7fa7f
-  FRONTEND_SHA: 5b1c323feed8b7ce46aa8543dbe116ffc4275473
+  FRONTEND_SHA: ee2b6136f070f04f66348dc6ad55fac11e7e4bcb
   QUALIFICATION_WORKFLOW_PATH: .github/workflows/gl14-04-qualification.yml
   QUALIFICATION_WORKFLOW_NAME: GL14.04 - CloudGuard qualification
-  QUALIFICATION_WORKFLOW_BLOB: dfce771fe2857af42b68fce3482167908012d1a2
+  QUALIFICATION_WORKFLOW_BLOB: 556b01605afdcc04b7afa83b2af263092e24d7f3
   QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id || '51685284318' }}
   QUALIFICATION_RUN_ATTEMPT: ${{ inputs.qualification_run_attempt || '1' }}
   FRONTEND_AI: ${{ inputs.frontend_ai || 'true' }}
