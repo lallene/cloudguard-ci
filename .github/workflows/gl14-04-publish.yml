@@ -44,7 +44,7 @@ env:
   FRONTEND_SHA: 41d121c52eb4bcdf9709258beed5273060b08d82
   READINESS_WORKFLOW_PATH: .github/workflows/gl14-04-release-readiness.yml
   READINESS_WORKFLOW_NAME: GL14.04 - CloudGuard release readiness
-  READINESS_WORKFLOW_BLOB: 581bc9fbe9c9839119fc3942f7d432fcf57ff281
+  READINESS_WORKFLOW_BLOB: d2d1aca9c83bc83dc5b544b980750829b1e139c7
   RUN_ID: ${{ inputs.readiness_run_id }}
   RUN_ATTEMPT: ${{ inputs.readiness_run_attempt }}
   COMPONENT: ${{ inputs.component }}
