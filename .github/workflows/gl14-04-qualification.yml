@@ -361,8 +361,8 @@ jobs:
         test "$GITHUB_REF" = refs/heads/main
         test ! -e source
         git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-frontend.git source
-        test "$(git -C source rev-parse HEAD)" = ee2b6136f070f04f66348dc6ad55fac11e7e4bcb
-        printf '%s\n' 'GITLAB_SOURCE_SHA=ee2b6136f070f04f66348dc6ad55fac11e7e4bcb'
+        test "$(git -C source rev-parse HEAD)" = 41d121c52eb4bcdf9709258beed5273060b08d82
+        printf '%s\n' 'GITLAB_SOURCE_SHA=41d121c52eb4bcdf9709258beed5273060b08d82'
     - name: Install locked frontend dependencies
       shell: bash
       run: |
@@ -396,7 +396,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        test "$(git rev-parse HEAD)" = ee2b6136f070f04f66348dc6ad55fac11e7e4bcb
+        test "$(git rev-parse HEAD)" = 41d121c52eb4bcdf9709258beed5273060b08d82
         git diff --exit-code HEAD --
         test -z "$(git status --porcelain --untracked-files=no)"
         printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
@@ -406,7 +406,7 @@ jobs:
       run: |
         set -euo pipefail
         mkdir -p coverage
-        printf '%s\n' 'component=frontend' 'gitlab_sha=ee2b6136f070f04f66348dc6ad55fac11e7e4bcb' "github_run_id=$GITHUB_RUN_ID" "github_run_attempt=$GITHUB_RUN_ATTEMPT" 'production_change=NOT_RUN' > coverage/qualification-context.txt
+        printf '%s\n' 'component=frontend' 'gitlab_sha=41d121c52eb4bcdf9709258beed5273060b08d82' "github_run_id=$GITHUB_RUN_ID" "github_run_attempt=$GITHUB_RUN_ATTEMPT" 'production_change=NOT_RUN' > coverage/qualification-context.txt
       working-directory: source
     - name: Upload qualification evidence
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -446,8 +446,8 @@ jobs:
         test "$GITHUB_REF" = refs/heads/main
         test ! -e frontend
         git -c credential.helper= -c http.followRedirects=false clone --no-tags --single-branch --branch main https://gitlab.com/cloudguard-application/cloudguard-frontend.git frontend
-        test "$(git -C frontend rev-parse HEAD)" = ee2b6136f070f04f66348dc6ad55fac11e7e4bcb
-        printf '%s\n' 'GITLAB_SOURCE_SHA=ee2b6136f070f04f66348dc6ad55fac11e7e4bcb'
+        test "$(git -C frontend rev-parse HEAD)" = 41d121c52eb4bcdf9709258beed5273060b08d82
+        printf '%s\n' 'GITLAB_SOURCE_SHA=41d121c52eb4bcdf9709258beed5273060b08d82'
     - name: Backend build and dependency validation
       shell: bash
       run: |
@@ -481,7 +481,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        test "$(git rev-parse HEAD)" = ee2b6136f070f04f66348dc6ad55fac11e7e4bcb
+        test "$(git rev-parse HEAD)" = 41d121c52eb4bcdf9709258beed5273060b08d82
         git diff --exit-code HEAD --
         test -z "$(git status --porcelain --untracked-files=no)"
         printf '%s\n' 'GITLAB_SOURCE_PRESERVATION=PASS'
